@@ -1,0 +1,397 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Leaky Bucket Box Office</title>
+<style>
+  :root {
+    --bg: #0f1012; --panel: #17181b; --panel2: #1e2024; --line: #2b2d32;
+    --ink: #f0efec; --ink2: #b9b8b1; --muted: #85847d;
+    --accent: #3987e5; --locked: #2a2c31; --avail: #1baf7a; --held: #eda100;
+    --booked: #6b6a66; --mine: #3987e5; --bad: #e66767; --good: #1baf7a;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--ink);
+         font: 14px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  header { padding: 18px 24px; border-bottom: 1px solid var(--line);
+           display: flex; flex-wrap: wrap; gap: 8px 24px; align-items: baseline; }
+  header h1 { margin: 0; font-size: 20px; letter-spacing: .2px; }
+  header .meta { color: var(--ink2); }
+  header .tag { margin-left: auto; color: var(--muted); font-size: 12px; }
+  main { display: grid; grid-template-columns: 340px minmax(0, 1fr); gap: 16px; padding: 16px 24px 32px; }
+  main > section, .grid2 > *, .row > * { min-width: 0; }   /* let the seat map scroll instead of widening the page */
+  @media (max-width: 980px) { main { grid-template-columns: minmax(0, 1fr); padding: 12px 16px; } }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 16px; }
+  .card + .card { margin-top: 16px; }
+  .card h2 { margin: 0 0 12px; font-size: 13px; text-transform: uppercase; letter-spacing: .8px; color: var(--ink2); }
+  label { display: block; color: var(--ink2); font-size: 12px; margin: 10px 0 4px; }
+  input, select { width: 100%; padding: 9px 10px; border-radius: 7px; border: 1px solid var(--line);
+                  background: var(--panel2); color: var(--ink); font: inherit; }
+  button { cursor: pointer; border: 0; border-radius: 7px; padding: 10px 14px; font: inherit; font-weight: 600;
+           background: var(--accent); color: #fff; }
+  button.ghost { background: transparent; color: var(--ink2); border: 1px solid var(--line); }
+  button.bad { background: #8f3434; }
+  button:disabled { opacity: .45; cursor: default; }
+  .row { display: flex; gap: 8px; } .row > * { flex: 1; }
+  .big { font-size: 28px; font-weight: 700; }
+  .muted { color: var(--muted); } .ink2 { color: var(--ink2); }
+  .state { display: inline-block; padding: 3px 9px; border-radius: 99px; font-size: 12px; font-weight: 700;
+           background: var(--panel2); border: 1px solid var(--line); }
+  .state.BOOKED { color: var(--good); border-color: var(--good); }
+  .state.PAYING { color: var(--held); border-color: var(--held); }
+  .state.FAILED, .state.SOLD_OUT { color: var(--bad); border-color: var(--bad); }
+  .bar { height: 8px; background: var(--panel2); border-radius: 99px; overflow: hidden; margin: 8px 0; }
+  .bar > div { height: 100%; background: var(--held); transition: width .4s linear; }
+  .ticket { border: 1px dashed var(--good); border-radius: 10px; padding: 12px; margin-top: 10px; }
+  .msg { margin: 10px 0; color: var(--ink2); }
+  /* theatre */
+  .screen { margin: 4px auto 18px; width: 70%; height: 6px; border-radius: 50%;
+            background: linear-gradient(90deg, transparent, #9ec5f5, transparent); box-shadow: 0 6px 22px #3987e555; }
+  .screen-label { text-align: center; color: var(--muted); font-size: 11px; letter-spacing: 3px; margin-top: -12px; margin-bottom: 14px; }
+  .theatre { overflow-x: auto; }
+  .seatgrid { display: grid; gap: 4px; justify-content: center; }
+  .seatrow { display: flex; gap: 4px; align-items: center; }
+  .rowlbl { width: 18px; color: var(--muted); font-size: 11px; text-align: center; }
+  .seat { width: 20px; height: 18px; border-radius: 5px 5px 3px 3px; background: var(--locked);
+          border: 1px solid #34363c; transition: background .3s; }
+  .seat.AVAILABLE { background: var(--avail); border-color: var(--avail); }
+  .seat.HELD { background: var(--held); border-color: var(--held); }
+  .seat.BOOKED { background: var(--booked); border-color: var(--booked); }
+  .seat.mine { background: var(--mine) !important; border-color: #9ec5f5 !important; }
+  .seat.mine-held { outline: 2px solid #fff; }
+  .gap { width: 12px; }
+  @media (max-width: 560px) {               /* whole theatre visible on a phone */
+    .seatgrid, .seatrow { gap: 2px; }
+    .seat { width: 12px; height: 12px; border-radius: 3px 3px 2px 2px; }
+    .gap { width: 6px; } .rowlbl { width: 12px; font-size: 10px; }
+  }
+  .catsep { height: 6px; }
+  .legend { display: flex; flex-wrap: wrap; gap: 14px; margin-top: 14px; color: var(--ink2); font-size: 12px; justify-content: center; }
+  .legend i { display: inline-block; width: 12px; height: 12px; border-radius: 3px; vertical-align: -2px; margin-right: 5px; }
+  .cats { display: flex; gap: 14px; justify-content: center; color: var(--muted); font-size: 12px; margin-top: 6px; }
+  /* bucket */
+  .grid2 { display: grid; grid-template-columns: 1.1fr 1fr; gap: 16px; margin-top: 16px; }
+  @media (max-width: 980px) { .grid2 { grid-template-columns: minmax(0, 1fr); } }
+  .tiles { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; }
+  @media (max-width: 560px) { .tiles { grid-template-columns: repeat(2, 1fr); } }
+  .tile { background: var(--panel2); border-radius: 8px; padding: 10px; }
+  .tile .v { font-size: 20px; font-weight: 700; }
+  .tile .k { color: var(--muted); font-size: 11px; }
+  .bucket { display: flex; gap: 16px; align-items: center; margin-bottom: 14px; }
+  .bucketviz { position: relative; width: 90px; height: 110px; border: 2px solid var(--ink2);
+               border-top: 0; border-radius: 0 0 14px 14px; overflow: hidden; flex: none; }
+  .bucketviz .water { position: absolute; bottom: 0; left: 0; right: 0; background: #3987e5aa; transition: height .5s; }
+  .bucketviz .hole { position: absolute; bottom: -2px; left: 40px; width: 10px; height: 4px; background: var(--bg); }
+  .drip { width: 6px; height: 6px; border-radius: 50%; background: var(--avail); margin: 2px auto 0; opacity: 0; }
+  .drip.go { animation: drip 1s ease-in; }
+  @keyframes drip { 0% { opacity: 1; transform: translateY(0); } 100% { opacity: 0; transform: translateY(26px); } }
+  .queue { list-style: none; padding: 0; margin: 0; max-height: 210px; overflow: auto; }
+  .queue li { display: flex; justify-content: space-between; padding: 5px 2px; border-bottom: 1px solid var(--line); font-size: 13px; }
+  .log { list-style: none; padding: 0; margin: 0; max-height: 260px; overflow: auto; font-size: 12.5px; }
+  .log li { padding: 4px 0; border-bottom: 1px solid var(--line); color: var(--ink2); }
+  .log b { color: var(--muted); font-weight: 500; margin-right: 6px; font-variant-numeric: tabular-nums; }
+  .ok { color: var(--good); } .err { color: var(--bad); }
+  .admin .row { margin-top: 8px; }
+  .small { font-size: 12px; }
+</style>
+</head>
+<body>
+<header>
+  <h1 id="movie">Loading...</h1>
+  <span class="meta" id="showmeta"></span>
+  <span id="connMsg" class="small" role="status"></span>
+  <span class="tag">CSD Booking - Sub-theme 3: Leaky-bucket seat release</span>
+</header>
+
+<main>
+  <section>
+    <div class="card" id="joinCard">
+      <h2>Book tickets</h2>
+      <label for="name">Your name</label>
+      <input id="name" placeholder="e.g. Asha" maxlength="24">
+      <label for="tickets">Tickets</label>
+      <select id="tickets"><option>1</option><option selected>2</option><option>3</option><option>4</option></select>
+      <div style="margin-top:14px"><button id="joinBtn" style="width:100%">Join the queue</button></div>
+      <p id="joinMsg" class="small" role="alert"></p>
+      <p class="muted small" style="margin-bottom:0">Seats are not sold all at once. The box office releases a small
+        batch every few seconds (the "leak"), and offers it to people in queue order. You hold the seats
+        while you pay; a seat is confirmed <b>only after payment succeeds</b>.</p>
+    </div>
+
+    <div class="card" id="statusCard" hidden>
+      <h2>Your booking</h2>
+      <div><span class="state" id="stState">-</span> <span class="ink2" id="stWho"></span></div>
+      <div id="stQueue" style="margin-top:12px"></div>
+      <div id="stHold" hidden>
+        <div style="margin-top:12px">Held for you: <b id="stHoldSeats"></b> - <b id="stAmount"></b></div>
+        <div class="bar"><div id="stHoldBar"></div></div>
+        <div class="muted small" id="stHoldLeft"></div>
+        <div class="row" style="margin-top:10px">
+          <button id="payOk">Pay (simulate approval)</button>
+          <button id="payFail" class="bad">Simulate failure</button>
+        </div>
+        <p class="muted small">Mock gateway - no card details are collected.</p>
+      </div>
+      <div id="stTicket" hidden class="ticket"></div>
+      <p class="msg" id="stMsg"></p>
+      <div class="row"><button class="ghost" id="leaveBtn">Leave / start over</button></div>
+    </div>
+
+    <div class="card admin">
+      <h2>Demo controls</h2>
+      <div class="row">
+        <div><label for="botN">Bots</label><input id="botN" type="number" value="150" min="1" max="500"></div>
+        <div><label for="botP">Pay success</label><input id="botP" type="number" value="0.8" step="0.05" min="0" max="1"></div>
+      </div>
+      <div class="row"><button id="botBtn">Spawn booking surge</button></div>
+      <div class="row">
+        <div><label for="cfgR">R seats / leak</label><input id="cfgR" type="number" value="10" min="1"></div>
+        <div><label for="cfgT">T seconds</label><input id="cfgT" type="number" value="10" min="1"></div>
+      </div>
+      <div class="row">
+        <div><label for="cfgH">Hold (s)</label><input id="cfgH" type="number" value="45" min="5"></div>
+        <div><label for="cfgC">Pay cap (0=off)</label><input id="cfgC" type="number" value="0" min="0"></div>
+      </div>
+      <div class="row"><button class="ghost" id="resetBtn">Reset show with these settings</button></div>
+      <p id="adminMsg" class="small" role="status" style="margin-bottom:0"></p>
+    </div>
+  </section>
+
+  <section>
+    <div class="card theatre">
+      <h2>Seat map (live)</h2>
+      <div class="screen"></div><div class="screen-label">SCREEN</div>
+      <div class="seatgrid" id="seatgrid"></div>
+      <div class="cats" id="cats"></div>
+      <div class="legend">
+        <span><i style="background:var(--locked);border:1px solid #34363c"></i>Not yet released</span>
+        <span><i style="background:var(--avail)"></i>Released</span>
+        <span><i style="background:var(--held)"></i>Held (payment in progress)</span>
+        <span><i style="background:var(--booked)"></i>Booked</span>
+        <span><i style="background:var(--mine)"></i>Yours</span>
+      </div>
+    </div>
+
+    <div class="grid2">
+      <div class="card">
+        <h2>Leaky bucket</h2>
+        <div class="bucket">
+          <div>
+            <div class="bucketviz"><div class="water" id="water"></div><div class="hole"></div></div>
+            <div class="drip" id="drip"></div>
+          </div>
+          <div>
+            <div class="muted small">Next seat release in</div>
+            <div class="big" id="nextRel">-</div>
+            <div class="ink2 small" id="rateTxt"></div>
+            <div class="muted small" id="queueTxt"></div>
+          </div>
+        </div>
+        <div class="tiles">
+          <div class="tile"><div class="v" id="tLocked">-</div><div class="k">locked</div></div>
+          <div class="tile"><div class="v" id="tAvail">-</div><div class="k">released, free</div></div>
+          <div class="tile"><div class="v" id="tHeld">-</div><div class="k">held</div></div>
+          <div class="tile"><div class="v" id="tBooked">-</div><div class="k">booked</div></div>
+          <div class="tile"><div class="v" id="tPaying">-</div><div class="k">paying now</div></div>
+          <div class="tile"><div class="v" id="tUsers">-</div><div class="k">booked / users</div></div>
+          <div class="tile"><div class="v" id="tWait">-</div><div class="k">avg wait (s)</div></div>
+          <div class="tile"><div class="v" id="tRev">-</div><div class="k">revenue</div></div>
+          <div class="tile"><div class="v" id="tOk">-</div><div class="k">payments ok</div></div>
+          <div class="tile"><div class="v" id="tDecl">-</div><div class="k">declined</div></div>
+          <div class="tile"><div class="v" id="tExp">-</div><div class="k">holds expired</div></div>
+          <div class="tile"><div class="v" id="tRef">-</div><div class="k">late refunds</div></div>
+        </div>
+        <p class="small" id="consistency" style="margin-bottom:0"></p>
+      </div>
+      <div class="card">
+        <h2>Queue head</h2>
+        <ul class="queue" id="queue"></ul>
+        <h2 style="margin-top:16px">Event log</h2>
+        <ul class="log" id="log"></ul>
+      </div>
+    </div>
+  </section>
+</main>
+
+<script>
+const $ = (id) => document.getElementById(id);
+let token = null, myUid = null, lastReleases = 0, built = false;
+try { token = sessionStorage.getItem("lb_token"); } catch (e) {}
+
+async function api(path, body) {
+  const opt = body ? { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) } : {};
+  const r = await fetch(path, opt);
+  let data = null;
+  try { data = await r.json(); } catch (e) {}
+  if (!r.ok) {
+    const err = new Error((data && (data.error || data.message)) || ("Request failed (" + r.status + ")"));
+    err.status = r.status;
+    throw err;
+  }
+  return data;
+}
+function flash(id, text, isError) {
+  const el = $(id); el.textContent = text || ""; el.className = "small " + (isError ? "err" : "ok");
+}
+const rs = (n) => "Rs " + Math.round(n).toLocaleString("en-IN");
+
+function buildGrid(show) {
+  const g = $("seatgrid"); g.innerHTML = "";
+  const catOf = {}; show.categories.forEach(c => c.rows.forEach(r => catOf[r] = c.name));
+  let prevCat = null;
+  for (const row of show.rows) {
+    if (prevCat && catOf[row] !== prevCat) { const s = document.createElement("div"); s.className = "catsep"; g.appendChild(s); }
+    prevCat = catOf[row];
+    const r = document.createElement("div"); r.className = "seatrow";
+    r.innerHTML = `<span class="rowlbl">${row}</span>`;
+    for (let n = 1; n <= show.per_row; n++) {
+      const s = document.createElement("div"); s.className = "seat"; s.id = "s-" + row + n; s.title = row + n;
+      r.appendChild(s);
+      if (show.aisles.includes(n)) { const gp = document.createElement("span"); gp.className = "gap"; r.appendChild(gp); }
+    }
+    r.insertAdjacentHTML("beforeend", `<span class="rowlbl">${row}</span>`);
+    g.appendChild(r);
+  }
+  $("cats").innerHTML = show.categories.slice().reverse()
+    .map(c => `<span>${c.name} (rows ${c.rows.slice().sort().join(",")}): ${rs(c.price)}</span>`).join("");
+  built = true;
+}
+
+function renderState(s) {
+  if (!built) {
+    buildGrid(s.show);
+    $("movie").textContent = s.show.movie;
+    $("showmeta").textContent = `${s.show.screen} - ${s.show.showtime}`;
+  }
+  for (const seat of s.seats) {
+    const el = $("s-" + seat.id); if (!el) continue;
+    const mine = myUid !== null && (seat.booked_by === myUid || seat.holder === myUid);
+    el.className = "seat " + seat.state + (mine ? " mine" : "") + (mine && seat.state === "HELD" ? " mine-held" : "");
+    el.title = `${seat.id} - ${seat.cat} ${rs(seat.price)} - ${seat.state.toLowerCase()}`;
+  }
+  const c = s.counts, cfg = s.config;
+  $("tLocked").textContent = c.locked; $("tAvail").textContent = c.available;
+  $("tHeld").textContent = c.held; $("tBooked").textContent = c.booked;
+  $("tPaying").textContent = s.paying; $("tUsers").textContent = `${s.users_booked} / ${s.users_total}`;
+  $("tWait").textContent = s.avg_wait == null ? "-" : s.avg_wait.toFixed(1);
+  $("tRev").textContent = rs(s.revenue);
+  $("tOk").textContent = s.stats.payments_ok; $("tDecl").textContent = s.stats.payments_declined;
+  $("tExp").textContent = s.stats.holds_expired; $("tRef").textContent = s.stats.late_refunds;
+  $("nextRel").textContent = s.next_release_in == null ? (c.booked === c.total ? "Sold out" : "All released")
+                                                        : s.next_release_in.toFixed(1) + " s";
+  $("rateTxt").textContent = `Leak: ${cfg.release_size} seats every ${cfg.release_interval}s ` +
+    `(${(cfg.release_size / cfg.release_interval * 60).toFixed(0)}/min), hold ${cfg.hold_timeout}s` +
+    (cfg.max_concurrent ? `, pay cap ${cfg.max_concurrent}` : "");
+  $("queueTxt").textContent = `${s.queue_length} waiting in the bucket`;
+  $("water").style.height = Math.min(100, s.queue_length / 3) + "%";
+  if (s.stats.releases !== lastReleases) {
+    lastReleases = s.stats.releases; const d = $("drip"); d.classList.remove("go"); void d.offsetWidth; d.classList.add("go");
+  }
+  $("queue").innerHTML = s.queue_preview.length ? s.queue_preview.map((q, i) =>
+    `<li><span>${i + 1}. ${q.uid === myUid ? "<b>You</b>" : escapeHtml(q.name)}</span><span class="muted">${q.tickets} seat${q.tickets > 1 ? "s" : ""}</span></li>`).join("")
+    : `<li class="muted">Queue is empty</li>`;
+  $("log").innerHTML = s.events.map(e => `<li><b>${e.t.toFixed(1)}s</b>${escapeHtml(e.msg)}</li>`).join("");
+  const inv = s.invariants;
+  $("consistency").innerHTML = inv.length ? `<span class="err">Consistency violations: ${inv.join("; ")}</span>`
+    : `<span class="ok">Consistency check passed</span> <span class="muted">- no seat held or booked twice; every booking has a captured payment
+       (ledger: ${s.ledger.captured} captured, ${s.ledger.declined} declined, ${s.ledger.refunded} refunded)</span>`;
+}
+
+function escapeHtml(t) { return String(t).replace(/[&<>"]/g, ch => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[ch])); }
+
+function chanceHtml(st) {
+  // People ahead of you want `seats_ahead` seats; `seats_unclaimed` are not yet sold or held.
+  const need = st.seats_ahead + st.tickets, left = st.seats_unclaimed, inPay = st.seats_in_payment;
+  let verdict, cls;
+  if (need <= left) { verdict = "Good chance: enough unsold seats for everyone ahead of you."; cls = "ok"; }
+  else if (need <= left + inPay) { verdict = "Possible: you get seats only if some payments ahead of you fail."; cls = "ink2"; }
+  else { verdict = "Unlikely: people ahead of you want more seats than remain."; cls = "err"; }
+  return `<div class="small" style="margin-top:8px">People ahead want <b>${st.seats_ahead}</b> seats; ` +
+         `<b>${left}</b> unsold + <b>${inPay}</b> in payment.<br><span class="${cls}">${verdict}</span></div>`;
+}
+
+function renderStatus(st) {
+  $("joinCard").hidden = true; $("statusCard").hidden = false;
+  myUid = st.uid;
+  $("stState").textContent = st.state.replace("_", " "); $("stState").className = "state " + st.state;
+  $("stWho").textContent = `${st.name} - ${st.tickets} ticket${st.tickets > 1 ? "s" : ""}`;
+  $("stQueue").innerHTML = st.state === "WAITING"
+    ? `<div class="muted small">Position in queue</div><div class="big">#${st.position} <span class="muted small">of ${st.queue_length}</span></div>` +
+      (st.next_release_in != null ? `<div class="muted small">next batch of seats in ${st.next_release_in.toFixed(1)} s</div>` : "") +
+      chanceHtml(st)
+    : "";
+  const paying = st.state === "PAYING";
+  $("stHold").hidden = !paying;
+  if (paying) {
+    $("stHoldSeats").textContent = st.hold_seats.join(", ");
+    $("stAmount").textContent = rs(st.amount);
+    $("stHoldBar").style.width = (100 * st.hold_remaining / st.hold_timeout) + "%";
+    $("stHoldLeft").textContent = st.paying_now ? "Processing payment with the bank..." : `${st.hold_remaining.toFixed(0)} s left to pay`;
+    $("payOk").disabled = $("payFail").disabled = st.paying_now;
+  }
+  $("stTicket").hidden = st.state !== "BOOKED";
+  if (st.state === "BOOKED")
+    $("stTicket").innerHTML = `<b>E-ticket</b><br>${escapeHtml($("movie").textContent)}<br>Seats <b>${st.seats.join(", ")}</b> - ${rs(st.amount)}<br><span class="muted small">Payment ref ${st.payment_ref}</span>`;
+  $("stMsg").textContent = st.message;
+}
+
+let offline = false;
+async function pollState() {
+  try { renderState(await api("/api/state")); if (offline) { offline = false; flash("connMsg", ""); } }
+  catch (e) { offline = true; flash("connMsg", "Connection to the box office lost - retrying...", true); }
+}
+async function pollStatus() {
+  if (!token) return;
+  try { renderStatus(await api("/api/status/" + token)); }
+  catch (e) { if (e.status === 404) forgetMe(); }   // only forget the booking if the server really doesn't know it
+}
+function forgetMe() {
+  token = null; myUid = null; try { sessionStorage.removeItem("lb_token"); } catch (_) {}
+  resetView();
+}
+function resetView() { $("joinCard").hidden = false; $("statusCard").hidden = true; }
+
+$("joinBtn").onclick = async () => {
+  const btn = $("joinBtn");
+  if (btn.disabled) return;
+  btn.disabled = true; flash("joinMsg", "");
+  try {
+    const r = await api("/api/join", { name: $("name").value.trim() || "Guest", tickets: +$("tickets").value });
+    token = r.token; try { sessionStorage.setItem("lb_token", token); } catch (e) {}
+    renderStatus(r.status);
+  } catch (e) { flash("joinMsg", e.message, true); }
+  finally { btn.disabled = false; }
+};
+async function pay(approve) {
+  $("payOk").disabled = $("payFail").disabled = true;
+  try { await api("/api/pay", { token, approve }); }
+  catch (e) { $("stMsg").textContent = e.message; }
+  pollStatus(); pollState();
+}
+$("payOk").onclick = () => pay(true);
+$("payFail").onclick = () => pay(false);
+$("leaveBtn").onclick = async () => {
+  try { if (token) await api("/api/leave", { token }); } catch (e) {}
+  forgetMe();
+};
+$("botBtn").onclick = async () => {
+  try {
+    const r = await api("/api/admin/bots", { count: +$("botN").value, success_prob: +$("botP").value });
+    flash("adminMsg", `Spawned ${r.spawned} bot customers.`);
+  } catch (e) { flash("adminMsg", e.message, true); }
+};
+$("resetBtn").onclick = async () => {
+  try {
+    await api("/api/admin/reset", { release_size: +$("cfgR").value, release_interval: +$("cfgT").value,
+                                    hold_timeout: +$("cfgH").value, max_concurrent: +$("cfgC").value });
+    forgetMe(); lastReleases = 0; flash("adminMsg", "Show reset.");
+  } catch (e) { flash("adminMsg", e.message, true); }
+};
+
+pollState(); pollStatus();
+setInterval(pollState, 800);
+setInterval(pollStatus, 500);
+</script>
+</body>
+</html>

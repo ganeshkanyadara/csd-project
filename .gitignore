@@ -1,0 +1,32 @@
+# Python
+.venv/
+__pycache__/
+*.pyc
+
+# test / scratch output
+.tmp/
+
+# server runtime files and offline wheels (deploy/server_ctl.sh)
+deploy/server.pid
+deploy/server.log
+deploy/wheels/
+
+# partial experiment runs (run_experiments.py --only)
+results/summary_*.md
+
+# LaTeX build files (keep the .tex sources and the PDFs)
+*.aux
+*.log
+*.toc
+*.out
+*.fls
+*.fdb_latexmk
+*.synctex.gz
+*.bbl
+*.blg
+
+# local tool / editor settings
+.claude/
+.vscode/
+.idea/
+.DS_Store

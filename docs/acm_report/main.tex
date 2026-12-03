@@ -1,0 +1,614 @@
+\documentclass[manuscript,screen,review]{acmart}
+
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{array}
+\usepackage{ragged2e}
+\usepackage{float}
+
+% Custom column types
+\newcolumntype{L}{>{\RaggedRight\arraybackslash}X}
+\newcolumntype{C}{>{\Centering\arraybackslash}X}
+
+\AtBeginDocument{%
+  \providecommand\BibTeX{{Bib\TeX}}}
+
+% ---- project values used in several places --------------------------------
+\newcommand{\repourl}{\url{https://github.com/ganeshkanyadara/csd-project}}
+\newcommand{\frontendurl}{\url{http://10.1.75.79:3500}}
+
+\begin{document}
+
+%% =================== TITLE & AUTHOR BLOCK =========================
+\title[Leaky-Bucket Movie Ticket Booking]{Leaky-Bucket Based Movie Ticket Booking}
+\subtitle{Design, Simulation and Evaluation of Rate-Controlled Seat Release (CSD Booking Theme, Sub-theme 3)}
+
+\author{K. Ganesh Babu (12341080)}
+\affiliation{%
+  \institution{Indian Institute of Technology Bhilai}
+  \country{India}}
+\author{R. Chaitanya Kumar (12341740)}
+\affiliation{%
+  \institution{Indian Institute of Technology Bhilai}
+  \country{India}}
+\author{L. Sashank (12341330)}
+\affiliation{%
+  \institution{Indian Institute of Technology Bhilai}
+  \country{India}}
+\author{R. Devendar (12341760)}
+\affiliation{%
+  \institution{Indian Institute of Technology Bhilai}
+  \country{India}}
+
+\renewcommand{\shortauthors}{Ganesh Babu, Chaitanya Kumar, Sashank, and Devendar}
+
+%% =================== ABSTRACT ======================================
+\begin{abstract}
+When a blockbuster opens for booking, thousands of users try to buy a few
+hundred seats within a minute. Selling every seat at once overloads the
+payment gateway: payments slow down and fail, seats are locked by doomed
+payments, and the winners are largely random. We design, implement and
+evaluate a \emph{leaky-bucket} booking system: users wait in a queue, a fixed
+number of seats $R$ is released every $T$ seconds, each released seat is held
+for the first eligible user in queue order, and a seat is booked \emph{only}
+after a successful payment; failed, abandoned or late payments never produce a
+booking. We built a discrete-event simulator that runs the leaky bucket, a
+virtual-queue baseline, an uncontrolled open sale and a proposed hybrid on one
+engine, a multi-threaded Flask web prototype, 60 automated tests and a
+randomised fuzz tester. Twelve experiments with 20 seeds each show that, for
+1000 users and 200 seats, the leaky bucket keeps peak concurrent payments at
+19.4 (gateway capacity 25) versus 102 for an open sale, holds payment failures
+at 18\% instead of 45\%, and serves users close to arrival order (Kendall
+$\tau = 0.91$ vs.\ 0.62), with zero duplicate or unpaid bookings in 2\,460
+runs. Because the bucket is open-loop, it overloads when payments slow down and
+collapses when tuned too fast; a hybrid that adds a concurrency cap cuts the
+mean wait from 177\,s to 111\,s and sells every seat in all stress tests.
+\end{abstract}
+
+\keywords{leaky bucket, rate limiting, ticket booking, discrete-event simulation, flash crowd, concurrency control, fairness}
+
+\maketitle
+
+%% =====================================================================
+\section{Introduction}
+\label{sec:intro}
+Online ticketing for high-demand events suffers from \emph{flash crowds}: demand
+arrives in a burst at a known opening time and exceeds supply many times over.
+The bottleneck is rarely the web page itself but the payment gateway, which can
+process only a limited number of payments concurrently. If all seats are opened
+at once, hundreds of users pay simultaneously, the gateway saturates, payments
+fail and are retried, and seats stay reserved for payments that will never
+complete.
+
+The leaky bucket is a classic traffic-shaping algorithm from computer
+networks~\cite{turner1986}: bursty input enters a buffer that drains at a
+constant rate, so the output is smooth regardless of the input. This project,
+Sub-theme~3 of the CSD \emph{Booking} theme, applies the idea to a cinema: the
+\emph{bucket} is the waiting queue and the \emph{leak} is the release of $R$
+seats every $T$ seconds. The goal is to control demand over time, protect the
+payment system, and measure waiting time, seat-allocation efficiency and
+fairness against baseline designs. Sections~\ref{sec:requirements}--\ref{sec:implementation}
+cover requirements, architecture, method and implementation;
+Section~\ref{sec:csd-themes} maps CSD topics; Sections~\ref{sec:results}
+and~\ref{sec:discussion} present results and limitations.
+
+\subsection{Motivation}
+Common responses to booking surges each have drawbacks. Scaling servers does not
+raise the third-party gateway's capacity. Captchas and random lotteries reduce
+load but give up arrival-order fairness. A virtual queue with a fixed number of
+payment slots (Sub-theme~1) is effective but offers no predictable release
+schedule. A leaky bucket bounds the rate of payments by construction, is
+independent of crowd size, is easy to communicate (``the next 10 seats in
+8\,s'') and needs no feedback from the bank. We quantify these benefits and
+their costs on a common simulator.
+
+\subsection{Scope of the Project}
+\textbf{In scope:} one show of 200 seats in three price categories (Recliner
+Rs.~400, Prime Rs.~250, Classic Rs.~150); users booking groups of 1--4 seats;
+time-based seat release; queue disciplines; seat holds with timeout; one retry
+after a failed payment; an optional bounded queue; four policies (leaky bucket,
+virtual queue, open sale, hybrid); a stochastic payment-gateway model with
+overload; a discrete-event simulator, 12 experiments, a live web prototype with
+mock payments and bot customers, and automated tests.
+\textbf{Out of scope:} real payment processing (no card data is collected),
+user accounts and anti-bot measures, user-selected seats (seats are assigned
+best-available, adjacent for groups), persistent storage, and multi-server
+deployment. These are discussed as future work.
+
+%% =====================================================================
+\section{Problem Statement and Requirements}
+\label{sec:requirements}
+Given $N$ users arriving in a burst for $S$ seats and a payment gateway of
+capacity $C$, sell the seats such that the gateway is not overloaded, users are
+served fairly in arrival order, and no seat is ever confirmed without a
+successful payment. Defaults: $N = 1000$, $S = 200$, $C = 25$, mean payment time
+25\,s, approval probability 0.85. Table~\ref{tab:requirements} maps each
+requirement to its implementation and evidence.
+
+\begin{table}[htbp]
+  \caption{Functional requirements and their implementation}
+  \label{tab:requirements}
+  \small
+  \begin{tabularx}{\columnwidth}{@{}p{0.42\columnwidth}L@{}}
+    \toprule
+    \textbf{Requirement} & \textbf{Implementation / Evidence} \\
+    \midrule
+    FR1 Release a fixed number of seats $R$ every $T$ seconds & \texttt{SeatInventory.release} driven by a RELEASE event every $T$\,s; test \texttt{test\_release\_rate\_is\_respected}; fuzz invariant \\
+    FR2 Serve users in queue order & FIFO queue in the engine; Kendall $\tau = 0.91$ (E1) \\
+    FR3 A released seat goes to the first eligible user who pays & \texttt{\_select} with the \texttt{fair\_eligible} discipline; failed holds return seats to the next user (\texttt{test\_seat\_goes\_to\_next\_user\_after\_failure}) \\
+    FR4 Confirm only after successful payment; failed or incomplete payments never book & hold-then-confirm: \texttt{confirm()} requires an approved payment \emph{and} a live hold of the same attempt; late approvals refunded; 0 violations in 2\,460 runs \\
+    FR5 Reduce surges; evaluate waiting time, efficiency, fairness & metrics module; experiments E1--E12, 20 seeds each \\
+    \bottomrule
+  \end{tabularx}
+\end{table}
+
+\subsection{Non-Functional Requirements}
+\textbf{Correctness:} no seat booked twice, no booking without payment or after
+hold expiry; target zero violations under concurrency and random inputs.
+\textbf{Performance:} a 1000-user simulation in well under one second, the full
+experiment suite (2\,460 runs) in under one minute; web state snapshot under
+5\,ms with 400 concurrent bot threads.
+\textbf{Reliability:} every user ends in a terminal state; no seat is left held.
+\textbf{Reproducibility:} identical results for identical seeds.
+\textbf{Usability:} the web page works at desktop and 375\,px phone width and
+shows queue position, hold countdown and an honest chance estimate.
+\textbf{Maintainability:} one engine for all policies.
+\textbf{Compatibility:} Python 3.10+ on Linux and Windows; three dependencies.
+\textbf{Security:} no card data; malformed input returns HTTP 400 instead of
+crashing; the server binds to localhost by default.
+
+%% =====================================================================
+\section{System Architecture and High-Level Design}
+\label{sec:architecture}
+Figure~\ref{fig:architecture} shows the components. Users join the
+\emph{bucket} (queue). A \emph{release timer} moves $R$ seats from LOCKED to
+AVAILABLE every $T$ seconds. The \emph{dispatcher} selects the next eligible
+user, \emph{holds} seats for them and starts a payment. The \emph{payment
+gateway} answers after a random delay. An approved payment with a live hold
+\emph{confirms} the seats (BOOKED); a declined, abandoned or timed-out payment
+cancels the hold and the seats return to AVAILABLE, where the dispatcher
+offers them to the next user. The \emph{seat inventory} is the single source of
+truth and is shared by the simulator and the web server. A \emph{metrics} layer
+turns each run into measurements, and an \emph{experiment harness} runs
+parameter sweeps.
+
+\begin{figure}[h]
+  \centering
+  \includegraphics[width=0.78\linewidth]{figures/architecture.pdf}
+  \caption{High-level system architecture.}
+  \label{fig:architecture}
+  \Description{Block diagram. Users join a bucket/queue (overflow if full). A
+  release timer releases R seats into the seat inventory, whose seats move
+  LOCKED, AVAILABLE, HELD, BOOKED under one lock. The dispatcher takes waiting
+  users and available seats, holds seats and starts payments at the payment
+  gateway. Approved payments with a live hold confirm seats; declined, timed-out
+  or abandoned payments cancel the hold and return seats to the pool.}
+\end{figure}
+
+Each seat has four states: LOCKED $\rightarrow$ AVAILABLE (release)
+$\rightarrow$ HELD (hold for one payment attempt) $\rightarrow$ BOOKED (confirm),
+with HELD $\rightarrow$ AVAILABLE on cancellation. BOOKED is terminal and is
+reachable only through \texttt{confirm()}.
+
+\subsection{Technology Stack}
+\textbf{Python 3} throughout (fast prototyping, scientific libraries);
+\textbf{heapq} event queue; \textbf{threading} with re-entrant locks;
+\textbf{NumPy} and \textbf{multiprocessing} for metrics and parallel seeds;
+\textbf{Matplotlib} for plots; \textbf{Flask} for the web prototype (small and
+sufficient for a single-process demo); HTML/CSS/vanilla JavaScript polling a
+JSON API; standard-library \textbf{unittest}. SimPy was considered, but a
+340-line custom engine gives full control over same-time event ordering and
+invariant checks.
+
+%% =====================================================================
+\section{Methodology}
+\label{sec:methodology}
+We combine an algorithmic design, a discrete-event simulation for controlled
+experiments, and a real-time prototype applying the same rules with real
+threads. Parameters below are defaults that experiments sweep.
+
+
+\subsection{Data Collection and Preparation}
+No external dataset was available, so inputs are generated synthetically and
+reproducibly from a seed. \emph{Flash crowd} (default): 70\% of users arrive
+with an exponential delay of mean 45\,s after opening, the rest uniformly over
+10 minutes; \emph{Poisson} (steady) and \emph{waves} (two bursts) are
+alternatives. Group sizes 1/2/3/4 have probabilities 35/45/10/10\% (mean
+$\bar{k} = 1.95$); patience is exponential with mean 15 minutes. Real arrival
+traces can be replayed from CSV (\texttt{user\_id, arrival\_time, tickets,
+patience}); the loader validates every row (positive tickets, non-negative
+times, unique ids) and reports the line number of bad rows. Synthetic traces may
+differ from real behaviour.
+
+\subsection{Analysis / Processing Method}
+\textbf{Discrete-event simulation.} A heap holds future events: ARRIVAL,
+RELEASE, PAY\_DONE, HOLD\_EXPIRE, ABANDON and LATE\_PAYMENT. Events at the same
+time are ordered payment results $\rightarrow$ abandonments $\rightarrow$
+releases $\rightarrow$ arrivals, so freed seats go to users already waiting.
+After every event the dispatcher runs:
+
+\begin{verbatim}
+while queue and available_seats > 0 and (cap is None or paying < cap):
+    i = select(queue, available_seats)      # who is "first eligible"?
+    if i is None: break
+    hold seats for queue[i]; start payment
+    schedule PAY_DONE at now + latency  (or HOLD_EXPIRE at now + hold)
+\end{verbatim}
+
+\textbf{Queue discipline.} Four rules were compared: \texttt{fifo} (head only),
+\texttt{first\_eligible} (first user whose group fits), \texttt{fair\_eligible}
+(first-eligible, but a user bypassed three times gets seats held back) and
+\texttt{random}. \texttt{fair\_eligible} is the default because it satisfies
+FR3 without starving groups (E6).
+
+\textbf{Payment gateway model.} Payment time is log-normal with mean 25\,s and
+coefficient of variation 0.5; 5\% of users abandon the payment page; approval
+probability is $p = 0.85$. With $n$ payments in progress and load $\rho = n/C$,
+if $\rho > 1$ the time is multiplied by $\rho$ and $p$ by
+$\max(0.05,\, 1 - 0.25(\rho - 1))$. Payments slower than the hold (120\,s) time
+out; a later approval is refunded.
+
+\textbf{Policies.} Leaky bucket: $R = 10$, $T = 15$\,s, no cap. Virtual queue:
+all seats at $t = 0$, at most $G = 10$ concurrent payments. Open sale: all seats
+at $t = 0$, random winner, no cap. Hybrid: $R = 20$, $T = 15$\,s, cap 20.
+
+\textbf{Tuning rule.} By Little's law~\cite{little1961}, concurrent payments
+$L = \lambda W$, where payment starts occur at
+$\lambda \approx \frac{R/T}{\bar{k}} \cdot a$ with $a \approx 1.23$ attempts per
+booking. For $R = 10$, $T = 15$\,s this predicts $L \approx 10.5$; the simulator
+measures a time-average of 8.9 and a peak of 19.4, because seats arrive in
+batches. $R/T$ is chosen so that the \emph{peak} stays at or below $C$.
+
+\textbf{Metrics.} Waiting time to confirmation (mean, P95); time until a
+rejected user is told; utilisation; payment failure rate and attempts per
+booking; peak concurrent payments and share of payments started on an
+overloaded gateway; Kendall $\tau$ between arrival and booking
+order~\cite{kendall1938}; Jain's index of waiting times~\cite{jain1984};
+success rate by group size.
+
+\textbf{Experiments.} E1 policies; E2 release rate; E3 batch size; E4 payment
+reliability; E5 demand; E6 discipline; E7 bucket capacity; E8 arrival pattern;
+E9 hold timeout; E10 matched load; E11 gateway latency; E12 congestion collapse.
+Each runs with seeds 1--20; we report mean $\pm$ 95\% CI ($1.96\,s/\sqrt{n}$).
+
+\subsection{Integration and Validation}
+The simulator and the web service share the same \texttt{SeatInventory}, so
+correctness evidence carries over. Validation operates at four levels.
+(1)~\texttt{consistency\_audit} runs after every simulation and counts duplicate
+bookings, bookings without successful payment, bookings after hold expiry,
+bookings of unreleased seats, ownership mismatches and seats left held; these
+counts are stored with every experiment run and must be zero.
+(2)~\texttt{check\_invariants} recounts seat states against the booking log.
+(3)~A narrated eight-seat simulation allows hand-checking every event.
+(4)~Simulated concurrency is compared with the Little's-law estimate.
+\texttt{run\_all.py} runs tests, fuzzing, the demo and all experiments, then
+checks every requirement against the results in a PASS/FAIL scorecard.
+
+%% =====================================================================
+\section{Implementation}
+\label{sec:implementation}
+
+\subsection{Backend and API Design}
+The core package \texttt{leaky\_booking} (about 1\,900 lines) contains
+\texttt{config} (validated settings and policy presets), \texttt{models},
+\texttt{inventory} (thread-safe seat state machine), \texttt{payment},
+\texttt{arrivals}, \texttt{engine} (simulator), \texttt{metrics},
+\texttt{live} (real-time service) and a CLI. The web backend
+(\texttt{app/server.py}) exposes a JSON API (Table~\ref{tab:interfaces}); a
+background thread calls \texttt{tick()} every 0.2\,s to release seats on
+schedule and expire holds. The bank call runs outside the lock so many users can
+pay concurrently, and its result is applied under the lock with the same
+\texttt{confirm()} check. Customers are identified by an unguessable random
+token returned by \texttt{/api/join}; there are no accounts, and the admin
+endpoints are unauthenticated, acceptable only because the server binds to
+localhost. Inputs are validated: malformed JSON or out-of-range values return
+HTTP 400, paying without a live hold returns 409, and a payment that finishes
+after an administrator reset is refunded (attempt ids are unique for the
+process lifetime).
+
+\begin{table}[htbp]
+  \caption{Interfaces and service endpoints}
+  \label{tab:interfaces}
+  \small
+  \begin{tabularx}{\columnwidth}{@{}p{0.38\columnwidth}L@{}}
+    \toprule
+    \textbf{Method / Interface} & \textbf{Purpose} \\
+    \midrule
+    \texttt{GET /} & single-page booking UI \\
+    \texttt{POST /api/join} & join the queue with a name and 1--4 tickets; returns a customer token \\
+    \texttt{GET /api/status/<token>} & queue position, hold countdown, seats, chance estimate \\
+    \texttt{POST /api/pay} & pay for the current hold (approve or simulate failure) \\
+    \texttt{POST /api/leave} & leave the queue or release an unpaid hold \\
+    \texttt{GET /api/state} & live snapshot: seat map, queue head, counters, event log, invariant check \\
+    \texttt{POST /api/admin/bots} & spawn up to 500 bot customers (surge demo) \\
+    \texttt{POST /api/admin/reset} & reset the show with new $R$, $T$, hold time and payment cap \\
+    \texttt{simulate(cfg)}, CLI & simulator entry points for experiments and scripts \\
+    \bottomrule
+  \end{tabularx}
+\end{table}
+
+\subsection{Frontend and Visualization}
+The front end (Figure~\ref{fig:ui}), live at \frontendurl, is one HTML page with CSS and vanilla
+JavaScript that polls \texttt{/api/state} every second. It shows a live seat map
+(grey not released, green released, amber held, dark booked, blue the user's
+own), a bucket panel with the countdown to the next release, counters, queue
+head and event log, and a booking panel with queue position, hold countdown,
+\emph{Pay} and \emph{Simulate failure} buttons and an e-ticket. Demo controls
+spawn bot surges and reset the show; a consistency banner runs the invariant
+check on every refresh.
+
+\begin{figure}[h]
+  \centering
+  \includegraphics[width=0.72\linewidth]{figures/ui.png}
+  \caption{Live web prototype during a 150-bot surge.}
+  \label{fig:ui}
+  \Description{Screenshot of the booking page. Left: join form and demo
+  controls. Centre: a 10-row seat map with a few amber held seats and grey
+  booked seats in the recliner rows, and the leaky bucket panel showing the next
+  release in 1.8 seconds, 129 users waiting, 5 paying now, 16 booked. Right:
+  queue head and event log of bookings with payment references. A green line
+  states that the consistency check passed.}
+\end{figure}
+
+\subsection{Database and Storage}
+Persistent storage is not required for a single show demo. All runtime state is
+kept in memory: seats in a dictionary keyed by seat id, the queue as a list of
+user ids, holds as a map from attempt id to (user, seats), and an append-only
+booking log. Configuration lives in frozen dataclasses. Experiment outputs are
+written as CSV (raw per-seed rows and aggregated summaries), PNG plots, a
+Markdown summary and CSV event traces under \texttt{results/}. A production
+version would move seats and holds to a transactional database.
+
+%% =====================================================================
+\section{CSD Themes and Topics Applied in the Project}
+\label{sec:csd-themes}
+Table~\ref{tab:csd-themes} maps the CSD topics actually used to the components
+where they appear; topics that were not implemented (load balancing, caching,
+database indexing, containerisation, CI/CD) are omitted.
+
+\begin{table*}[t]
+  \caption{Mapping of relevant themes and topics to their use in the project}
+  \label{tab:csd-themes}
+  \footnotesize
+  \setlength{\tabcolsep}{5pt}
+  \renewcommand{\arraystretch}{1.25}
+
+  \begin{tabularx}{\textwidth}{@{}
+    p{0.17\textwidth}
+    p{0.27\textwidth}
+    X
+    @{}}
+    \toprule
+    \textbf{Theme / Topic} &
+    \textbf{Where Used in the Project} &
+    \textbf{Justification / Design Rationale} \\
+    \midrule
+
+    Rate Limiting / Traffic Shaping &
+    Leaky-bucket release timer; bounded queue (bucket capacity) &
+    Converts a bursty arrival process into a constant release rate $R/T$, bounding gateway load independently of crowd size \\
+
+    API Design &
+    Flask JSON API (Table~\ref{tab:interfaces}) &
+    Small resource-oriented endpoints; status by opaque token; 400/409 error codes; polling keeps the server stateless per request \\
+
+    Concurrency / Asynchronous Processing &
+    \texttt{SeatInventory} under a re-entrant lock; ticker thread; bank call outside the lock; bot threads &
+    Mutual exclusion prevents double booking; doing slow I/O outside the critical section lets many payments proceed in parallel \\
+
+    Microservices vs.\ Monolith &
+    Single-process monolith (core package + Flask app) &
+    One show and one process: a monolith avoids distributed-state problems; the inventory boundary would become a service in production \\
+
+    Design Patterns &
+    Monitor (lock-guarded inventory); Strategy-like policy presets on one engine; producer--consumer queue; state machine for seats/users &
+    One engine with interchangeable policies makes comparisons fair; explicit state machines make invariants checkable \\
+
+    Authentication / Authorization &
+    Per-customer random tokens; admin endpoints unauthenticated (localhost only) &
+    Sufficient for a local demo; documented limitation; production would add accounts and admin access control \\
+
+    Error Handling and Resilience &
+    Hold timeout, refund of late approvals, one retry, input validation, horizon clean-up &
+    Every failure path returns seats to the pool and leaves the system consistent; hybrid cap prevents congestion collapse \\
+
+    Algorithms and Complexity &
+    Discrete-event engine (heap), dispatcher, \texttt{fair\_eligible} selection, aisle-aware group seating &
+    $O(\log n)$ per event; selection scans the queue, $O(q)$ worst case; 4000 users $\times$ 20 seeds run in seconds \\
+
+    Testing Strategy &
+    60 \texttt{unittest} tests, fuzz harness, consistency audit, \texttt{run\_all.py} &
+    Unit, behavioural, concurrency, API and regression tests plus property-based fuzzing of invariants \\
+
+    Version Control &
+    Git repository on GitHub (Appendix~\ref{app:repo}) &
+    Source, results and documentation published for review and reproduction \\
+
+    \bottomrule
+  \end{tabularx}
+\end{table*}
+
+\textbf{Concurrency.} The core guarantee (FR4) is enforced by a monitor:
+\texttt{hold}, \texttt{confirm} and \texttt{cancel\_hold} execute under one
+re-entrant lock, and \texttt{confirm} checks that the seats are still held by the
+\emph{same} payment attempt. Optimistic versioning was considered, but with only a
+handful of seats in play at any moment, contention is low and a single lock is
+simpler to reason about. Sixty threads racing for 50 seats and a 400-thread live
+stress test produced no violation.
+
+\textbf{Rate limiting.} The leaky bucket is a pure time-based limiter, chosen
+over a token bucket because the opening burst is exactly what overloads the
+gateway. Experiments showed its open-loop nature is also its weakness (E10--E12),
+which motivated adding a closed-loop concurrency cap (the hybrid), analogous to
+TCP combining pacing with a congestion window~\cite{jacobson1988}.
+
+\textbf{Error handling.} Every failure path is explicit: declined payments and
+expired holds cancel the hold and re-dispatch; a late approval is refunded; a
+reset during payment is refunded; the simulation horizon aborts in-flight
+payments without confirming them. Testing found 11 real bugs (e.g.\ the reset
+race), each fixed with a regression test.
+
+%% =====================================================================
+\section{Results and Evaluation}
+\label{sec:results}
+Table~\ref{tab:e1} and Figure~\ref{fig:results} compare the four policies under
+the default flash crowd (E1).
+
+\begin{table}[htbp]
+  \caption{E1: 1000 users, 200 seats, gateway capacity 25 (mean of 20 seeds; $\pm$ = 95\% CI)}
+  \label{tab:e1}
+  \small
+  \begin{tabular}{@{}lrrrr@{}}
+    \toprule
+    \textbf{Metric} & \textbf{Leaky bucket} & \textbf{Virtual queue} & \textbf{Open sale} & \textbf{Hybrid} \\
+    \midrule
+    Mean wait to confirmation (s) & 177.0 $\pm$ 2.5 & 193.9 $\pm$ 9.4 & 98.1 $\pm$ 6.1 & 110.7 $\pm$ 4.6 \\
+    P95 wait (s) & 314.9 & 362.5 & 226.4 & 204.2 \\
+    Payment failure rate & 18.3\% & 18.4\% & 44.9\% & 18.4\% \\
+    Peak concurrent payments & 19.4 & 10.0 & 102.2 & 20.0 \\
+    Attempts per booking & 1.23 & 1.23 & 1.83 & 1.23 \\
+    Kendall $\tau$ (order fairness) & 0.911 & 0.937 & 0.617 & 0.878 \\
+    Seat utilisation & 100\% & 100\% & 100\% & 100\% \\
+    Duplicate / unpaid bookings & 0 / 0 & 0 / 0 & 0 / 0 & 0 / 0 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\begin{figure}[h]
+  \centering
+  \includegraphics[width=0.85\linewidth]{figures/E1_policy_bars.png}
+  \caption{E1: headline metrics for the four policies (mean and 95\% CI, 20 seeds).}
+  \label{fig:results}
+  \Description{Six bar charts comparing leaky bucket, virtual queue, open sale
+  and hybrid: mean wait 177, 194, 98, 111 s; time until rejected 264, 302, 209,
+  186 s; payment failure 18.3, 18.4, 44.9, 18.4 percent; peak concurrent payments
+  19.4, 10, 102.2, 20 against a capacity line at 25; attempts per booking 1.2,
+  1.2, 1.8, 1.2; Kendall tau 0.91, 0.94, 0.62, 0.88.}
+\end{figure}
+
+The leaky bucket keeps the gateway below capacity, so payment failures stay at
+the natural 18\% instead of 45\%, and seats go out close to arrival order. The
+open sale has the shortest mean wait only for its random winners: 82\% of its
+payments start on an overloaded gateway and each booking takes 1.8 attempts.
+It also books more users (128.6 vs.\ 104.7) because the scramble favours
+single-ticket buyers (22\% success vs.\ 6\% for groups of four). The hybrid
+reduces the leaky bucket's mean wait by 37\% while staying under capacity.
+
+\textbf{Design findings.} E2: best $R \approx 15$--20 per 15\,s (peak load at
+capacity); $R = 2$ gives 764\,s waits, $R = 200$ 42\% failures. E3: keep
+batches small, $T \le$ mean payment time. E5: mean wait levels off at
+$\approx$175\,s however many users arrive. E6: first-eligible gives groups of
+four 0\% success; \texttt{fair\_eligible} gives every size $\approx$10\%. E7: a
+bucket of 2--3$\times$ the seats tells losers in about a minute instead of
+4--5. E8: peak load $\approx$19 for every arrival pattern. E9: best hold
+$\approx$60\,s.
+
+\textbf{Limitations found.} E10: at equal peak load the virtual queue waits
+less because it is closed-loop. E11: when payments slow to 90\,s, the leaky
+bucket reaches 55 concurrent payments and 30\% failures; the hybrid stays at 20
+and 19\%. E12 (Figure~\ref{fig:collapse}, 600 seats, 4000 users): a bucket
+released far faster than the gateway can serve \emph{collapses}: payments
+exceed the hold, time out and re-offer seats, adding load, until 95\% of
+payments fail and only 24--48\% of seats sell; the hybrid sells 100\% at every
+rate.
+
+\begin{figure}[h]
+  \centering
+  \includegraphics[width=0.85\linewidth]{figures/E12_congestion_collapse.png}
+  \caption{E12: congestion collapse of a mistuned leaky bucket versus the hybrid.}
+  \label{fig:collapse}
+  \Description{Charts against release rate from 40 to 640 seats per minute. The
+  leaky bucket's share of seats sold falls from 100 percent to about 24 percent
+  and its payment failure rate rises to about 98 percent, while the hybrid sells
+  100 percent with about 19 percent failures at every rate.}
+\end{figure}
+
+\subsection{Performance}
+\textbf{Setup:} Linux laptop, Python 3.14, NumPy 2.5, Flask 3.1. \textbf{Simulator:}
+the full suite of 12 experiments (2\,460 simulation runs, up to 4000 users each)
+completes in about 25\,s using all CPU cores; a single 1000-user run takes
+milliseconds. \textbf{Correctness under load:} 60 unit and integration tests pass
+in 12\,s; 2000--5000 random fuzz configurations show 0 invariant violations;
+the 2\,460 experiment runs contain 0 duplicate, unpaid, after-expiry or
+unreleased-seat bookings. \textbf{Web prototype:} with 400 bot threads a
+snapshot takes $\le$1\,ms and a tick $\le$0.5\,ms, and the ledger always
+satisfies \emph{booked = captured $-$ refunded}. The scorecard reports 14/14
+checks passed, and identical seeds reproduce identical summaries.
+
+%% =====================================================================
+\section{Discussion and Limitations}
+\label{sec:discussion}
+The leaky bucket achieved its goals: surge smoothing independent of demand,
+near-FIFO fairness, and strong consistency that is easy to guarantee because
+only a few seats are in play at once. Two findings were unexpected: the literal
+``first eligible user'' rule starves large groups, and a mistuned bucket does not
+merely slow down but collapses. Both led to design changes (\texttt{fair\_eligible}
+and the hybrid cap).
+
+\textbf{Limitations.} (1)~Open-loop control: the bucket needs tuning to the
+gateway and cannot react to payment speed; the virtual queue is faster at equal
+load. (2)~The gateway overload model, patience distribution and synthetic
+arrivals are simplifications; they determine the size, not the direction, of the
+E11 and E12 effects. Confidence intervals use the normal value 1.96; Student's
+$t$ (2.09 for 19 degrees of freedom) would widen them by 7\% without changing any
+conclusion. (3)~Arrival order decides the winners, so users who arrive earlier
+or run multiple sessions benefit; there are no accounts or anti-bot measures.
+(4)~Users cannot choose specific seats. (5)~The prototype keeps state in memory
+in one process, with unauthenticated admin endpoints.
+
+\textbf{Future work.} An adaptive (AIMD) leak rate driven by measured payment
+latency; a token-bucket variant; seat choice among released seats during the
+user's own hold; replay of real booking traces; and a production design with
+transactional storage, a shared queue, idempotent payment callbacks and
+authentication.
+
+%% =====================================================================
+\section{AI Tool Usage Declaration}
+\label{sec:ai-usage}
+AI assistance (Anthropic Claude, used through Claude Code) was used extensively
+in this project: designing and writing
+the simulator, web prototype, experiment harness and tests; debugging; running
+and analysing experiments; generating figures; and drafting the documentation
+and this report. The authors defined the problem and requirements, directed the
+work, reviewed the design decisions, ran and inspected the system, the tests and
+the results, and studied the code and documentation in order to explain and
+defend it. All reported numbers are produced by the project's code and can be
+regenerated with \texttt{python run\_all.py}.
+
+%% =====================================================================
+\begin{thebibliography}{5}
+\bibitem{jacobson1988} Van Jacobson. 1988. Congestion Avoidance and Control. In \emph{Proceedings of ACM SIGCOMM '88}. 314--329.
+\bibitem{jain1984} Raj Jain, Dah-Ming Chiu, and William Hawe. 1984. \emph{A Quantitative Measure of Fairness and Discrimination for Resource Allocation in Shared Computer Systems}. Technical Report DEC-TR-301. Digital Equipment Corporation.
+\bibitem{kendall1938} Maurice G. Kendall. 1938. A New Measure of Rank Correlation. \emph{Biometrika} 30, 1/2 (1938), 81--93.
+\bibitem{little1961} John D. C. Little. 1961. A Proof for the Queuing Formula: $L = \lambda W$. \emph{Operations Research} 9, 3 (1961), 383--387.
+\bibitem{turner1986} Jonathan S. Turner. 1986. New Directions in Communications (or Which Way to the Information Age?). \emph{IEEE Communications Magazine} 24, 10 (1986), 8--15.
+\end{thebibliography}
+
+%% =====================================================================
+\appendix
+
+\section{Source Code and Repository}
+\label{app:repo}
+\textbf{GitHub repository:} \repourl
+
+\noindent\textbf{Final working front end:} \frontendurl. The application runs
+in the background on the course server (VM \texttt{10.1.75.79}, container
+\texttt{stu123\_sys1}); it listens on container port 3000, which is published
+as host port 3500. It is managed with \texttt{deploy/server\_ctl.sh}
+(\texttt{start}, \texttt{stop}, \texttt{status}).
+
+\noindent\textbf{Folder structure:} \texttt{leaky\_booking/} core package and
+simulator; \texttt{app/} Flask server and web page; \texttt{experiments/}
+experiments E1--E12; \texttt{tests/} 60 tests and the fuzz harness;
+\texttt{results/} generated CSVs, plots, traces and \texttt{VERIFICATION.md};
+\texttt{docs/} reports and guides; \texttt{run\_all.py} one-command verification.
+
+\noindent\textbf{Reproduce:} create a virtual environment, run
+\texttt{pip install -r requirements.txt}, then \texttt{python run\_all.py}
+(tests, fuzzing, demo, experiments and scorecard, about one minute),
+\texttt{python -m leaky\_booking.explain} (narrated eight-seat simulation), and
+\texttt{python app/server.py} (web prototype; set \texttt{PORT} to change the
+port).
+
+\end{document}
+\endinput
